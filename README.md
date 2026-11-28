@@ -183,7 +183,7 @@ jupyter lab notebooks/
 
 Requirements: PyTorch 2.2+, NumPy, Matplotlib, scikit-learn (see `requirements.txt`). Each notebook selects a device automatically (CUDA, then Apple MPS, then CPU); set `NN_DEVICE=cpu` (or `cuda`, `mps`) to override. Notebooks 01–04 and 06–09 use only NumPy. A few with tiny models stepping one action at a time (reinforcement learning and MuZero, the Neural Turing Machine, Neural ODEs, CTC, the Wasserstein GAN) deliberately run on CPU.
 
-**Run time.** On an Apple M1 Pro, most notebooks finish in under two minutes and the heaviest in 5–15 minutes. On CPU only, Mamba (65), WaveNet (33), mHC (82), compressed sparse attention (84) and the early-2026 capstone (85) take 10–20 minutes and Kimi Delta Attention (86) about 35; the other 2026 notebooks have not been timed on CPU.
+**Run time.** On an Apple M1 Pro, most notebooks finish in under two minutes and the heaviest in 5–15 minutes (DETR, 53, takes about 16; MobileNet/EfficientNet, 42, about 13; NeRF, 54, about 9). On CPU only, Mamba (65), WaveNet (33), mHC (82), compressed sparse attention (84) and the early-2026 capstone (85) take 10–20 minutes and Kimi Delta Attention (86) about 35; the other 2026 notebooks have not been timed on CPU.
 
 **Saved outputs.** Every notebook except 90–95 is committed with the outputs of a full run, so it reads like an article on GitHub. Those six 2026 notebooks are the heaviest and have not been executed in this repository yet; run them locally or in Colab (roughly 5–20 minutes each on a recent GPU or Apple silicon). Reports of failures are welcome.
 
