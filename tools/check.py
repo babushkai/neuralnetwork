@@ -15,10 +15,10 @@ sys.path.insert(0, str(ROOT / "tools"))
 from build import parse  # noqa: E402
 
 # Cells added to a notebook outside nb_src (kept deliberately). Keys: notebook stem → extra code-cell sources.
-EXTRA_CELLS = {"72_2025_tiny_recursive_model": {"make_puzzles(grids, B=1000)"}}
+EXTRA_CELLS = {"78_2025_tiny_recursive_model": {"make_puzzles(grids, B=1000)"}}
 # Notebooks allowed to be committed without outputs: the heaviest 2026 notebooks, not yet executed here.
-NO_OUTPUTS_OK = {"84_2026_gated_deltanet_2", "85_2026_gated_residual", "86_2026_cheaper_sparse_attention_indexers",
-                 "87_2026_causal_encoder_decoder", "88_2026_looped_transformers", "89_2026_constant_lr_checkpoint_averaging"}
+NO_OUTPUTS_OK = {"90_2026_gated_deltanet_2", "91_2026_gated_residual", "92_2026_cheaper_sparse_attention_indexers",
+                 "93_2026_causal_encoder_decoder", "94_2026_looped_transformers", "95_2026_constant_lr_checkpoint_averaging"}
 
 errors = []
 srcs = sorted((ROOT / "nb_src").glob("*.py"))
