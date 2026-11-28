@@ -13,12 +13,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PANELS = [
     ("06", 0, "1982 · Hopfield network: recall from corrupted patterns"),
     ("14", 2, "2001 · Echo state network: free-running chaotic prediction"),
-    ("27", 1, "2014 · Neural Turing Machine: learned write/read pattern"),
-    ("29", 1, "2015 · ResNet: gradient reaching the first layers"),
-    ("36", 0, "2016 · YOLO: single-pass detection on unseen scenes"),
-    ("46", 0, "2020 · In-context learning vs. least squares"),
-    ("56", 0, "2022 · Latent diffusion with classifier-free guidance"),
-    ("82", 2, "2026 · Attention residuals: attention over depth"),
+    ("28", 1, "2014 · Neural Turing Machine: learned write/read pattern"),
+    ("30", 1, "2015 · ResNet: gradient reaching the first layers"),
+    ("37", 0, "2016 · YOLO: single-pass detection on unseen scenes"),
+    ("50", 0, "2020 · In-context learning vs. least squares"),
+    ("62", 0, "2022 · Latent diffusion with classifier-free guidance"),
+    ("88", 2, "2026 · Attention residuals: attention over depth"),
 ]
 
 def images(num):
