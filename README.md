@@ -12,6 +12,7 @@ A runnable history of neural networks in 96 Jupyter notebooks, from the McCulloc
 - [How the notebooks are written](#how-the-notebooks-are-written)
 - [Reading paths](#reading-paths)
 - [Running the notebooks](#running-the-notebooks)
+- [Training LLMs on a Mac](#training-llms-on-a-mac)
 - [Repository layout](#repository-layout)
 - [Sources and accuracy](#sources-and-accuracy)
 
@@ -187,12 +188,17 @@ Requirements: PyTorch 2.2+, NumPy, Matplotlib, scikit-learn (see `requirements.t
 
 **Saved outputs.** Every notebook except 90–95 is committed with the outputs of a full run, so it reads like an article on GitHub. Those six 2026 notebooks are the heaviest and have not been executed in this repository yet; run them locally or in Colab (roughly 5–20 minutes each on a recent GPU or Apple silicon). Reports of failures are welcome.
 
+## Training LLMs on a Mac
+
+[`llm/`](llm/) holds two larger notebooks for Apple Silicon Macs with plenty of unified memory, written with [MLX](https://github.com/ml-explore/mlx) instead of PyTorch: [pretraining a 124M-parameter GPT from scratch](llm/01_pretrain_from_scratch.ipynb) on TinyStories, and [LoRA fine-tuning Qwen3-4B](llm/02_lora_finetune.ipynb) on text-to-SQL (exact match 44.5% → 80.5%). They need their own environment; see [`llm/README.md`](llm/README.md).
+
 ## Repository layout
 
 ```
 notebooks/    the 96 notebooks (.ipynb)
 assets/diagrams/  one architecture diagram per notebook (PNG), shown at the top of each notebook
 nb_src/       their sources, in a plain-text "#%% md" / "#%%" cell format that diffs cleanly
+llm/          MLX notebooks for training LLMs on Apple Silicon (own requirements.txt)
 tools/
   build.py         nb_src/<name>.py → notebooks/<name>.ipynb; expands shared snippets; keeps outputs of unchanged cells
   snippets/        shared code inlined at build time: device setup, digits loader, text corpora, a small GPT
