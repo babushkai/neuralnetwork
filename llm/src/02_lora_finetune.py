@@ -16,8 +16,16 @@ Only $A$ and $B$ are trained, typically well under 1% of the parameters, so the 
 On an M5 Max with 128 GB, the whole notebook takes about 12 minutes: 8 minutes of training (600 steps, batch 8) plus two evaluations; add the 2.3 GB model download on first run. The same notebook works with larger base models; see the table in *Scaling up*.
 #%%
 import os, sys, json, random, re, subprocess, time, pathlib
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"            # keep download bars out of the saved notebook
+import datasets; datasets.disable_progress_bars()
 from datasets import load_dataset
 from mlx_lm import load, generate
+import numpy as np
+import matplotlib.pyplot as plt
+from IPython.display import display, HTML
+import html as htmllib
+import matplotlib.ticker as mticker
+plt.rcParams.update({"figure.dpi": 110, "axes.grid": True, "grid.alpha": 0.3, "axes.spines.top": False, "axes.spines.right": False})
 
 BASE = "mlx-community/Qwen3-4B-Instruct-2507-4bit"   # downloaded from the Hub on first use (~2.3 GB)
 DATA = pathlib.Path("data/sql")
@@ -71,6 +79,18 @@ msgs = to_chat(splits["train"][0])["messages"]
 print("training sequence:\n" + tok.apply_chat_template(msgs, tokenize=False))
 print("generation prompt ends with:", repr(tok.apply_chat_template(msgs[:-1], add_generation_prompt=True, tokenize=False)[-40:]))
 #%% md
+How long are the examples? Prompts (system message, schema and question) are far longer than the answers, which is why `mask_prompt` matters: without it most of the loss would be spent on re-predicting the schema.
+#%%
+sample = [to_chat(r)["messages"] for r in splits["train"].select(range(2000))]
+p_len = [len(tok.apply_chat_template(m[:-1], add_generation_prompt=True)) for m in sample]
+a_len = [len(tok.encode(m[-1]["content"])) for m in sample]
+fig, ax = plt.subplots(figsize=(8, 3))
+bins = np.arange(0, max(p_len) + 10, 4)
+ax.hist(p_len, bins=bins, alpha=0.7, label=f"prompt (median {np.median(p_len):.0f})")
+ax.hist(a_len, bins=bins, alpha=0.7, label=f"answer, trained on (median {np.median(a_len):.0f})")
+ax.set_xlabel("tokens"); ax.set_ylabel("examples"); ax.set_title(f"Token lengths, {len(sample):,} training examples"); ax.legend()
+plt.tight_layout(); plt.show()
+#%% md
 ## Evaluation: exact match
 
 The model's reply is compared with the reference after normalising whitespace, case, quote style and a trailing semicolon. Exact match is strict: a correct query written differently (other aliasing, a redundant clause) counts as wrong, so it understates accuracy. But it is cheap, deterministic, and it moves when the model learns the dataset's conventions, which is what fine-tuning is for. Decoding is greedy.
@@ -79,26 +99,23 @@ def norm(sql):
     sql = sql.strip().strip("`").removeprefix("sql").strip().rstrip(";").replace('"', "'")
     return re.sub(r"\s+", " ", sql).lower()
 
-def evaluate(model, tok, examples, n=N_TEST, show=3):
-    hits, t0 = 0, time.time()
-    for i, msgs in enumerate(examples[:n]):
+def evaluate(model, tok, examples, n=N_TEST):
+    """Greedy answers for the first n examples; returns a list of (correct, answer)."""
+    res, t0 = [], time.time()
+    for msgs in examples[:n]:
         prompt = tok.apply_chat_template(msgs[:-1], add_generation_prompt=True, tokenize=False)
-        out = generate(model, tok, prompt, max_tokens=128)
-        ok = norm(out) == norm(msgs[-1]["content"])
-        hits += ok
-        if i < show:
-            print(f"Q:    {msgs[1]['content'].split('Question: ')[1]}\nref:  {msgs[-1]['content']}\nmodel:{' ' if ok else ' ✗ '}{out.strip()}\n")
-    acc = hits / n
-    print(f"exact match {hits}/{n} = {acc:.1%}  ({time.time() - t0:.0f}s)")
-    return acc
+        out = generate(model, tok, prompt, max_tokens=128).strip()
+        res.append((norm(out) == norm(msgs[-1]["content"]), out))
+    print(f"exact match {sum(r[0] for r in res)}/{n} = {np.mean([r[0] for r in res]):.1%}  ({time.time() - t0:.0f}s)")
+    return res
 
 model, tok = load(str(LOCAL))
-acc_base = evaluate(model, tok, test)
+res_base = evaluate(model, tok, test); acc_base = np.mean([r[0] for r in res_base])
 del model
 #%% md
 ## Train the LoRA adapter
 
-The training run is the `mlx_lm lora` command with a YAML config, launched as a subprocess so its progress streams into the notebook. Key settings:
+Training runs in this notebook's process through `mlx-lm`'s own training loop (`mlx_lm.lora.train_model`, the function behind the `mlx_lm lora` command), with a callback that receives the loss, learning rate, throughput and memory at every report. The same `config` saved as YAML runs unchanged from a terminal: `python -m mlx_lm lora -c data/sql/lora_config.yaml`. Key settings:
 
 - `num_layers: -1` puts adapters in every transformer layer; `rank: 16`, `scale: 20` (the $\alpha/r$ factor).
 - `batch_size: 8`, `iters: 600`, learning rate `2e-5` with warm-up and cosine decay: about 0.6 epochs of 8,000 examples. With `scale: 20`, a learning rate of `1e-4` diverged within 60 steps here (validation loss 0.20 → 0.95).
@@ -116,36 +133,110 @@ config = {
     "steps_per_report": 25, "steps_per_eval": 100, "val_batches": 25, "save_every": 200, "seed": 0,
 }
 cfg_path = DATA / "lora_config.yaml"
-cfg_path.write_text(json.dumps(config, indent=1))       # JSON is valid YAML
-
-t0 = time.time()
-proc = subprocess.Popen([sys.executable, "-m", "mlx_lm", "lora", "-c", str(cfg_path)],
-                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-log = []
-for line in proc.stdout:
-    line = re.sub(r"\x1b\[[0-9;]*m", "", line)             # strip terminal colours
-    log.append(line)
-    if line.startswith("Trainable") or re.match(r"\s+\d+\s+(val\s+)?[\d.]+\s", line):
-        print(line, end="")
-assert proc.wait() == 0, "".join(log[-30:])
-print(f"training took {(time.time() - t0) / 60:.1f} min")
+_ = cfg_path.write_text(json.dumps(config, indent=1))   # JSON is valid YAML
+#%% md
+The dashboard redraws at every report (every 25 steps) and validation (every 100): training and validation loss, the learning rate the optimiser actually used, throughput, and peak memory.
 #%%
-import matplotlib.pyplot as plt
-tr = [(int(m[1]), float(m[2])) for m in re.finditer(r"^\s+(\d+)\s+([\d.]+)\s", "".join(log), re.M)]
-va = [(int(m[1]), float(m[2])) for m in re.finditer(r"^\s+(\d+)\s+val\s+([\d.]+)", "".join(log), re.M)]
-plt.figure(figsize=(6, 3.5))
-plt.plot(*zip(*tr), label="train"); plt.plot(*zip(*va), "o-", label="validation")
-plt.xlabel("step"); plt.ylabel("loss on assistant tokens"); plt.legend(); plt.title("LoRA fine-tuning"); plt.tight_layout(); plt.show()
+import io, types, contextlib
+import mlx.core as mx
+from mlx_lm import lora as lora_cli
+from mlx_lm.tuner.callbacks import TrainingCallback
+from mlx_lm.tuner.datasets import load_dataset as load_sft_dataset
+from mlx_lm import cli_ui
+
+def lora_dashboard(tr, va, elapsed):
+    fig, ax = plt.subplots(1, 4, figsize=(15, 3.4))
+    it = lambda rows: [r["iteration"] for r in rows]
+    if tr: ax[0].plot(it(tr), [r["train_loss"] for r in tr], "o-", ms=3, label="train")
+    if va: ax[0].plot(it(va), [r["val_loss"] for r in va], "s-", color="tab:red", ms=4, label="validation")
+    ax[0].set_yscale("log"); ax[0].set_title("Loss on answer tokens (log)")
+    ax[0].yaxis.set_major_locator(mticker.FixedLocator([0.05, 0.1, 0.2, 0.5, 1, 2, 3])); ax[0].yaxis.set_major_formatter(mticker.FormatStrFormatter("%g")); ax[0].yaxis.set_minor_formatter(mticker.NullFormatter())
+    if tr or va: ax[0].legend(fontsize=8)
+    if tr: ax[1].plot(it(tr), [r["learning_rate"] for r in tr], "o-", ms=3, color="tab:purple")
+    ax[1].set_title("Learning rate"); ax[1].ticklabel_format(axis="y", style="sci", scilimits=(0, 0))
+    if tr: ax[2].plot(it(tr), [r["tokens_per_second"] for r in tr], "o-", ms=3, color="tab:orange")
+    ax[2].set_ylim(bottom=0); ax[2].set_title("Throughput (tokens/s)")
+    if tr: ax[3].plot(it(tr), [r["peak_memory"] for r in tr], "o-", ms=3, color="tab:gray")
+    ax[3].set_ylim(bottom=0); ax[3].set_title("Peak memory (GB)")
+    for a in ax: a.set_xlim(0, config["iters"]); a.set_xlabel("step")
+    fig.suptitle(f"LoRA on {BASE.split('/')[-1]} · {elapsed / 60:.1f} min elapsed", fontsize=11)
+    plt.tight_layout(); plt.close(fig)
+    return fig
+
+class LiveDashboard(TrainingCallback):
+    def __init__(self):
+        self.tr, self.va, self.t0 = [], [], time.time()
+        self.handle = display(lora_dashboard([], [], 0), display_id=True)
+    def on_train_loss_report(self, info):
+        self.tr.append(info); self.handle.update(lora_dashboard(self.tr, self.va, time.time() - self.t0))
+    def on_val_loss_report(self, info):
+        self.va.append(info); self.handle.update(lora_dashboard(self.tr, self.va, time.time() - self.t0))
+
+args = vars(lora_cli.build_parser().parse_args([]))          # the command's defaults, then our config on top
+args.update(config)
+for k, v in lora_cli.CONFIG_DEFAULTS.items():
+    if args.get(k) is None: args[k] = v
+args = types.SimpleNamespace(**args)
+
+np.random.seed(args.seed)
+model, tok = load(str(LOCAL))
+train_set, valid_set, _ = load_sft_dataset(args, tok)
+live = LiveDashboard()
+console = cli_ui.make_console()                              # mlx-lm's shared terminal display: silence it,
+console.quiet, console.is_jupyter, console.file = True, False, io.StringIO()   # the dashboard replaces it
+with contextlib.redirect_stdout(io.StringIO()):
+    lora_cli.train_model(args, model, train_set, valid_set, live)
+tr, va = live.tr, live.va
+print(f"training took {(time.time() - live.t0) / 60:.1f} min; final train loss {tr[-1]['train_loss']:.3f}, "
+      f"validation loss {va[-1]['val_loss']:.3f}; peak memory {tr[-1]['peak_memory']:.1f} GB")
+del model; mx.clear_cache()
 #%% md
 ## After fine-tuning
 
 Load the base model with the adapter applied and run the same test set.
 #%%
 model, tok = load(str(LOCAL), adapter_path=str(ADAPTERS))
-acc_lora = evaluate(model, tok, test)
+res_lora = evaluate(model, tok, test); acc_lora = np.mean([r[0] for r in res_lora])
 print(f"\nexact match: base {acc_base:.1%} -> LoRA {acc_lora:.1%}")
 #%% md
-On the M5 Max this run raised exact match from 44.5% to 80.5% on 200 held-out questions, with 8 minutes of training. The samples above show where the gain comes from. The base model already writes correct SQL for most questions; it loses exact match on the dataset's conventions: single instead of double quotes, numbers quoted as strings, values re-capitalised or trimmed (`'mariners'` for `"@ mariners"`), multi-line formatting, a trailing semicolon. A few hundred LoRA steps teach those conventions. That pattern is typical: fine-tuning is very effective at *format, style and task conventions*, and much less effective at adding knowledge the base model lacks.
+### Before vs. after
+
+Left: accuracy. Middle: what happened to each test question: fixed by fine-tuning, broken by it, or unchanged. Right: *why* the wrong answers are wrong. An answer that becomes correct once all quote marks are removed differs only in quoting (`week = '13'` for `week = 13`, single vs. double quotes); everything else is a substantive difference (a value, column, condition or the query's shape).
+#%%
+b_ok = np.array([r[0] for r in res_base]); l_ok = np.array([r[0] for r in res_lora])
+def kind(ans, ref):
+    if norm(ans) == norm(ref): return "correct"
+    return "quoting only" if norm(ans).replace("'", "") == norm(ref).replace("'", "") else "substantive"
+refs = [m[-1]["content"] for m in test[:N_TEST]]
+kinds = {name: [kind(r[1], ref) for r, ref in zip(res, refs)] for name, res in [("base", res_base), ("LoRA", res_lora)]}
+
+fig, ax = plt.subplots(1, 3, figsize=(14, 3.8), gridspec_kw={"width_ratios": [1, 1.1, 1.3]})
+bars = ax[0].bar(["base", "LoRA"], [acc_base * 100, acc_lora * 100], color=["tab:gray", "tab:green"])
+ax[0].bar_label(bars, fmt="%.1f%%"); ax[0].set_ylim(0, 100); ax[0].set_ylabel("exact match (%)"); ax[0].set_title(f"{N_TEST} held-out questions")
+m = np.array([[np.sum(b_ok & l_ok), np.sum(b_ok & ~l_ok)], [np.sum(~b_ok & l_ok), np.sum(~b_ok & ~l_ok)]])
+ax[1].imshow(m, cmap="Greens"); ax[1].grid(False)
+for (i, j), v in np.ndenumerate(m):
+    ax[1].text(j, i, f"{v}\n{['both right', 'broken', 'fixed', 'both wrong'][2 * i + j]}", ha="center", va="center", fontsize=10)
+ax[1].set_xticks([0, 1]); ax[1].set_xticklabels(["LoRA right", "LoRA wrong"]); ax[1].set_yticks([0, 1]); ax[1].set_yticklabels(["base right", "base wrong"])
+ax[1].set_title("Per-question outcome")
+cats, cols = ["correct", "quoting only", "substantive"], ["tab:green", "tab:orange", "tab:red"]
+left = np.zeros(2)
+for c, col in zip(cats, cols):
+    v = np.array([kinds["base"].count(c), kinds["LoRA"].count(c)])
+    ax[2].barh(["base", "LoRA"], v, left=left, color=col, label=c); left += v
+ax[2].invert_yaxis(); ax[2].set_xlabel("questions"); ax[2].set_title("Kind of answer"); ax[2].legend(fontsize=8, loc="lower right")
+plt.tight_layout(); plt.show()
+#%% md
+A sample of questions side by side, with the reference, the base model's answer and the fine-tuned model's answer (green: exact match).
+#%%
+def cell(t, ok):
+    return f"<td style='text-align:left;font-family:monospace;font-size:11px;padding:4px;background:{'#e6f4e6' if ok else '#fbe9e9'}'>{htmllib.escape(t).replace(chr(10), '<br>')}</td>"
+order = [i for i in range(N_TEST) if not b_ok[i] and l_ok[i]][:4] + [i for i in range(N_TEST) if b_ok[i] and l_ok[i]][:2] + [i for i in range(N_TEST) if not l_ok[i]][:3]
+rows = "".join(f"<tr><td style='text-align:left;font-size:12px;padding:4px;max-width:260px'>{htmllib.escape(test[i][1]['content'].split('Question: ')[1])}</td>"
+               f"<td style='text-align:left;font-family:monospace;font-size:11px;padding:4px'>{htmllib.escape(refs[i])}</td>{cell(res_base[i][1], b_ok[i])}{cell(res_lora[i][1], l_ok[i])}</tr>" for i in order)
+display(HTML(f"<table><tr><th>question</th><th>reference</th><th>base</th><th>LoRA</th></tr>{rows}</table>"))
+#%% md
+On the M5 Max this run raised exact match from 44.5% to 80.5% on 200 held-out questions, with 8 minutes of training and 5.1 GB peak memory: 75 questions fixed, 3 broken, 36 wrong both times. The charts and the table above show where the gain comes from. The base model already writes correct SQL for most questions; it loses exact match on the dataset's conventions: single instead of double quotes, numbers quoted as strings, values re-capitalised or trimmed (`'mariners'` for `"@ mariners"`), multi-line formatting, a trailing semicolon. A few hundred LoRA steps teach those conventions. That pattern is typical: fine-tuning is very effective at *format, style and task conventions*, and much less effective at adding knowledge the base model lacks.
 #%% md
 ## Fuse and serve
 
