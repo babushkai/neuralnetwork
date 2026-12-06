@@ -17,6 +17,7 @@ This notebook trains a decoder-only language model from random weights on one Ma
 | Optimiser | AdamW, linear warm-up, cosine decay, clip 1.0 | The usual recipe |
 #%%
 import os, time, math, json, pathlib
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"            # keep download bars out of the saved notebook
 import numpy as np
 import mlx.core as mx
 import mlx.nn as nn
@@ -24,6 +25,15 @@ import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_map
 import tiktoken
 import matplotlib.pyplot as plt
+from IPython.display import display, HTML
+import html as htmllib
+import matplotlib.ticker as mticker
+
+def nice_log_y(ax, ticks=(0.1, 0.2, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 11)):
+    """Log-scale y axis labelled with plain numbers."""
+    ax.set_yscale("log"); ax.yaxis.set_major_locator(mticker.FixedLocator(ticks))
+    ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("%g")); ax.yaxis.set_minor_formatter(mticker.NullFormatter())
+plt.rcParams.update({"figure.dpi": 110, "axes.grid": True, "grid.alpha": 0.3, "axes.spines.top": False, "axes.spines.right": False})
 
 info = mx.device_info()
 print(f"device: {info['device_name']}, memory {info['memory_size'] / 2**30:.0f} GiB, "
@@ -62,7 +72,8 @@ The text is tokenised once with GPT-2's BPE and stored as a flat `uint16` array 
 
 The first run downloads TinyStories (~1 GB of Parquet) through 🤗 `datasets` and tokenises it with all CPU cores: 474M tokens in about a minute on the M5 Max, plus download time. Later runs reuse `data/*.bin`.
 #%%
-from datasets import load_dataset
+from datasets import load_dataset, disable_progress_bars
+disable_progress_bars()
 
 enc = tiktoken.get_encoding("gpt2")
 EOT = enc.eot_token
@@ -109,6 +120,17 @@ def get_batch(data, B, T):
     ix = np.random.randint(0, len(data) - T - 1, size=B)
     x = np.stack([data[i:i + T + 1] for i in ix]).astype(np.int32)
     return mx.array(x[:, :-1]), mx.array(x[:, 1:])
+#%% md
+How long are the documents? Each story is a run of tokens between two end-of-text markers. With `ctx=512` most whole stories fit in one training window, so the model regularly sees a story from its first word to its end, and learns to stop.
+#%%
+ends = np.flatnonzero(np.asarray(val_data) == EOT)
+lengths = np.diff(np.concatenate([[-1], ends])) - 1
+fig, ax = plt.subplots(figsize=(8, 3))
+ax.hist(lengths, bins=np.arange(0, 1000, 10), color="tab:blue", alpha=0.8)
+ax.axvline(CFG["ctx"], color="tab:red", ls="--", label=f"context length ({CFG['ctx']})")
+ax.axvline(np.median(lengths), color="k", ls=":", label=f"median ({np.median(lengths):.0f})")
+ax.set_xlabel("story length (tokens)"); ax.set_ylabel("stories"); ax.set_title(f"{len(lengths):,} validation stories: {np.mean(lengths <= CFG['ctx']):.0%} fit in one window")
+ax.legend(); plt.tight_layout(); plt.show()
 #%% md
 ## Model
 
@@ -178,6 +200,20 @@ model = GPT(enc.n_vocab, CFG["d"], CFG["n_layer"], CFG["n_head"])
 n_params = sum(v.size for _, v in tree_flatten(model.parameters()))
 n_emb = model.emb.weight.size
 print(f"{n_params / 1e6:.1f}M parameters ({(n_params - n_emb) / 1e6:.1f}M excluding the embedding)")
+
+groups = {"embedding (tied output)": 0, "attention": 0, "MLP (SwiGLU)": 0, "norms": 0}
+for name, v in tree_flatten(model.parameters()):
+    key = "embedding (tied output)" if name.startswith("emb") else "attention" if ".attn." in name else "MLP (SwiGLU)" if ".mlp." in name else "norms"
+    groups[key] += v.size
+fig, ax = plt.subplots(figsize=(8, 2.2))
+left = 0
+for (k, v), c in zip(groups.items(), ["tab:gray", "tab:blue", "tab:orange", "tab:green"]):
+    ax.barh(0, v / 1e6, left=left, color=c, label=f"{k}: {v / 1e6:.1f}M" if v > 1e5 else f"{k}: {v / 1e3:.0f}k")
+    left += v / 1e6
+ax.set_yticks([]); ax.set_xlabel("parameters (millions)")
+ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.15), ncol=4, frameon=False, fontsize=8); ax.grid(False)
+ax.set_title("Where the parameters are", pad=30)
+plt.tight_layout(); plt.show()
 #%% md
 ## Training step
 
@@ -196,6 +232,14 @@ schedule = optim.join_schedules(
      optim.cosine_decay(CFG["lr"], CFG["max_steps"] - CFG["warmup"], end=CFG["min_lr"])],
     [CFG["warmup"]])
 optimizer = optim.AdamW(learning_rate=schedule, betas=[0.9, 0.95], eps=1e-8, weight_decay=CFG["weight_decay"])
+
+steps = np.arange(0, CFG["max_steps"], 10)
+est_steps = int(TIME_BUDGET_MIN * 60 * 41_000 / (CFG["batch_size"] * CFG["grad_accum"] * CFG["ctx"]))
+fig, ax = plt.subplots(figsize=(8, 2.8))
+ax.plot(steps, [schedule(mx.array(int(s))).item() for s in steps], color="tab:purple")
+ax.axvspan(0, est_steps, color="tab:orange", alpha=0.15, label=f"≈ steps in {TIME_BUDGET_MIN:.0f} min on an M5 Max (41k tok/s)")
+ax.set_xlabel("step"); ax.set_ylabel("learning rate"); ax.set_title("Warm-up + cosine schedule"); ax.legend()
+plt.tight_layout(); plt.show()
 
 master = model.parameters()                                    # float32 master weights
 grad_fn = mx.value_and_grad(bf16_loss)
@@ -247,42 +291,17 @@ def load_ckpt():
 resumed = load_ckpt()
 if resumed:
     master, step, history = resumed
+    for k in ("samples", "s_step", "s_loss", "s_lr", "s_gnorm"):
+        history.setdefault(k, [])                              # checkpoints from older versions of this notebook
     print(f"resumed from step {step}")
 else:
-    step, history = 0, {"step": [], "train": [], "val": [], "tok_per_s": []}
+    step, history = 0, {"step": [], "train": [], "val": [], "tok_per_s": [], "samples": [],
+                        "s_step": [], "s_loss": [], "s_lr": [], "s_gnorm": []}   # s_*: every optimiser step
     optimizer.init(master)
 #%% md
-## Train
+## Sampling
 
-Runs until `TIME_BUDGET_MIN` minutes have passed or `max_steps` is reached, evaluating every `eval_every` steps and saving a checkpoint at each evaluation.
-#%%
-tokens_per_step = CFG["batch_size"] * CFG["grad_accum"] * CFG["ctx"]
-t_start = time.time(); t_last = t_start; tok_since = 0; train_losses = []
-while step < CFG["max_steps"] and time.time() - t_start < TIME_BUDGET_MIN * 60:
-    master, loss, gnorm = train_step(master, CFG["grad_accum"])
-    mx.eval(master, optimizer.state, loss)
-    step += 1; tok_since += tokens_per_step; train_losses.append(loss.item())
-    if step % CFG["eval_every"] == 0 or step == 1:
-        now = time.time(); tps = tok_since / (now - t_last); t_last, tok_since = now, 0
-        val = evaluate(master, CFG["eval_batches"])
-        tr = float(np.mean(train_losses[-CFG["eval_every"]:]))
-        for k, v in zip(("step", "train", "val", "tok_per_s"), (step, tr, val, tps)):
-            history[k].append(v)
-        print(f"step {step:6d} | train {tr:.3f} | val {val:.3f} | lr {optimizer.learning_rate.item():.2e} "
-              f"| |g| {gnorm.item():.2f} | {tps / 1e3:.0f}k tok/s | peak mem {mx.get_peak_memory() / 2**30:.1f} GiB")
-        save_ckpt(master, step, history)
-save_ckpt(master, step, history)
-print(f"stopped at step {step}: {step * tokens_per_step / 1e6:.0f}M tokens seen in total")
-#%%
-fig, ax = plt.subplots(1, 2, figsize=(11, 3.5))
-ax[0].plot(history["step"], history["train"], label="train"); ax[0].plot(history["step"], history["val"], label="validation")
-ax[0].set_xlabel("step"); ax[0].set_ylabel("cross-entropy (nats/token)"); ax[0].set_ylim(top=min(6, max(history["val"]))); ax[0].legend(); ax[0].set_title("Loss")
-ax[1].plot(history["step"][1:], [t / 1e3 for t in history["tok_per_s"][1:]]); ax[1].set_xlabel("step"); ax[1].set_ylabel("thousand tokens / s"); ax[1].set_title("Throughput")
-plt.tight_layout(); plt.show()
-#%% md
-## Sample
-
-Generation with a key–value cache: the prompt is processed once, then each new token attends to the cached keys and values instead of recomputing the whole sequence. Temperature and top-k sampling.
+Generation with a key–value cache: the prompt is processed once, then each new token attends to the cached keys and values instead of recomputing the whole sequence. Temperature and top-k sampling. Defined before training so the dashboard can show what the model writes as it learns.
 #%%
 def generate(prompt, max_new=200, temperature=0.8, top_k=50):
     model.update(tree_map(lambda p: p.astype(mx.bfloat16), master))
@@ -299,12 +318,171 @@ def generate(prompt, max_new=200, temperature=0.8, top_k=50):
         out.append(nxt); x = mx.array([[nxt]])
     return prompt + enc.decode(out)
 
+#%% md
+## Train
+
+Runs until `TIME_BUDGET_MIN` minutes have passed or `max_steps` is reached, evaluating at steps 1, 50, 100 and then every `eval_every` steps, and saving a checkpoint at each evaluation.
+
+The dashboard below redraws at every evaluation: training loss (every step, and its moving average) against validation loss; the learning rate; the gradient norm before clipping; throughput. Under it, a log of what the model writes from the same prompt as training goes on: babble, then words, then sentences, then stories.
+#%%
+def smooth(y, k=50):
+    y = np.asarray(y, dtype=float)
+    if len(y) < k: return y
+    c = np.cumsum(np.insert(y, 0, 0)); out = (c[k:] - c[:-k]) / k
+    return np.concatenate([np.full(k - 1, np.nan), out])
+
+def dashboard(h):
+    fig, ax = plt.subplots(2, 2, figsize=(12, 6.5))
+    a = ax[0, 0]
+    a.plot(h["s_step"], h["s_loss"], color="tab:blue", alpha=0.2, lw=0.6, label="train (per step)")
+    a.plot(h["s_step"], smooth(h["s_loss"]), color="tab:blue", lw=1.5, label="train (50-step mean)")
+    a.plot(h["step"], h["val"], "o-", color="tab:red", ms=3, label="validation")
+    nice_log_y(a); a.set_ylabel("cross-entropy (nats/token, log scale)"); a.set_title("Loss"); a.legend(fontsize=8)
+    if h["val"]: a.annotate(f"{h['val'][-1]:.3f}", (h["step"][-1], h["val"][-1]), textcoords="offset points", xytext=(-10, 8), color="tab:red", fontsize=9)
+    ax[0, 1].plot(h["s_step"], h["s_lr"], color="tab:purple"); ax[0, 1].set_title("Learning rate"); ax[0, 1].ticklabel_format(axis="y", style="sci", scilimits=(0, 0))
+    ax[1, 0].plot(h["s_step"], h["s_gnorm"], color="tab:green", alpha=0.3, lw=0.6); ax[1, 0].plot(h["s_step"], smooth(h["s_gnorm"]), color="tab:green")
+    ax[1, 0].axhline(1.0, color="k", ls="--", lw=0.8, label="clip threshold"); nice_log_y(ax[1, 0], (0.1, 0.2, 0.3, 0.5, 1, 2, 5, 10, 20)); ax[1, 0].set_title("Gradient norm (before clipping)"); ax[1, 0].legend(fontsize=8)
+    ax[1, 1].plot(h["step"][1:], [t / 1e3 for t in h["tok_per_s"][1:]], "o-", color="tab:orange", ms=3)
+    ax[1, 1].set_ylim(bottom=0); ax[1, 1].set_title("Throughput (thousand tokens/s)")
+    for a in ax[1]: a.set_xlabel("step")
+    tok_seen = (h["step"][-1] if h["step"] else 0) * tokens_per_step
+    fig.suptitle(f"step {h['step'][-1] if h['step'] else 0:,} · {tok_seen / 1e6:.0f}M tokens · peak memory {mx.get_peak_memory() / 2**30:.1f} GiB", fontsize=11)
+    plt.tight_layout(); plt.close(fig)
+    return fig
+
+def samples_html(h):
+    rows = "".join(f"<tr><td style='text-align:right;padding:2px 8px;color:#888'>{st:,}</td><td style='text-align:right;padding:2px 8px'>{v:.2f}</td>"
+                   f"<td style='text-align:left;padding:2px 8px'>{htmllib.escape(t)}</td></tr>" for st, v, t in h["samples"])
+    return HTML(f"<table style='font-size:12px;font-family:monospace'><tr><th>step</th><th>val loss</th><th style='text-align:left'>sample from “{SAMPLE_PROMPT}”</th></tr>{rows}</table>")
+
+SAMPLE_PROMPT = "Once upon a time"
+tokens_per_step = CFG["batch_size"] * CFG["grad_accum"] * CFG["ctx"]
+dash = display(dashboard(history), display_id=True)
+table = display(samples_html(history), display_id=True)
+t_start = time.time(); t_last = t_start; tok_since = 0
+while step < CFG["max_steps"] and time.time() - t_start < TIME_BUDGET_MIN * 60:
+    lr = optimizer.learning_rate.item()
+    master, loss, gnorm = train_step(master, CFG["grad_accum"])
+    mx.eval(master, optimizer.state, loss)
+    step += 1; tok_since += tokens_per_step
+    for k, v in zip(("s_step", "s_loss", "s_lr", "s_gnorm"), (step, loss.item(), lr, gnorm.item())):
+        history[k].append(v)
+    if step % CFG["eval_every"] == 0 or step in (1, 50, 100):
+        now = time.time(); tps = tok_since / (now - t_last)
+        val = evaluate(master, CFG["eval_batches"])
+        tr = float(np.mean(history["s_loss"][-min(step, CFG["eval_every"]):]))
+        for k, v in zip(("step", "train", "val", "tok_per_s"), (step, tr, val, tps)):
+            history[k].append(v)
+        history["samples"].append((step, val, generate(SAMPLE_PROMPT, max_new=40)[len(SAMPLE_PROMPT):].replace("\n", " ")))
+        dash.update(dashboard(history)); table.update(samples_html(history))
+        save_ckpt(master, step, history)
+        t_last, tok_since = time.time(), 0                     # exclude eval/plotting time from throughput
+save_ckpt(master, step, history)
+dash.update(dashboard(history))
+print(f"stopped at step {step}: {step * tokens_per_step / 1e6:.0f}M tokens seen, final validation loss {history['val'][-1]:.3f}")
+#%% md
+## Samples
+
+Three prompts, 200 new tokens each, temperature 0.8, top-k 50.
+#%%
 for p in ["Once upon a time, there was a little dog named", "Lily wanted to go to the park, but", "The sun was"]:
     print(generate(p)); print("-" * 80)
 #%% md
+## Looking inside the trained model
+
+Four views of what the model has learned. All use the validation set or fresh prompts, never training text.
+#%% md
+### Loss by position in the context window
+
+Average loss of the prediction at each position, over many random validation windows. Early in a window the model knows little about the story (who the characters are, what is happening); later tokens can be predicted from the context, so loss falls with position. That drop is the model *using* its context: a model that ignored it would give a flat line.
+#%%
+model.update(tree_map(lambda p: p.astype(mx.bfloat16), master))
+per_pos = np.zeros(CFG["ctx"]); n_win = 0
+for _ in range(40):
+    x, y = get_batch(val_data, CFG["batch_size"], CFG["ctx"])
+    logits, _ = model(x)
+    ce = nn.losses.cross_entropy(logits.astype(mx.float32), y, reduction="none")
+    per_pos += np.array(ce.sum(axis=0)); n_win += x.shape[0]
+per_pos /= n_win
+fig, ax = plt.subplots(figsize=(8, 3))
+ax.plot(np.arange(1, CFG["ctx"] + 1), per_pos, color="tab:blue", alpha=0.35, lw=0.8)
+ax.plot(np.arange(1, CFG["ctx"] + 1), smooth(per_pos, 16), color="tab:blue")
+ax.set_xscale("log"); ax.set_xlabel("position in window (tokens of context + 1, log scale)"); ax.set_ylabel("loss (nats/token)")
+ax.set_title(f"Loss falls from {per_pos[0]:.2f} at position 1 to {per_pos[-64:].mean():.2f} over the last 64 positions")
+plt.tight_layout(); plt.show()
+#%% md
+### Where the model is surprised
+
+A validation story with each token shaded by the model's loss on it: white is predicted confidently, deep red is a surprise. Hover over a token to see its probability. Function words and the continuation of a name are easy; new names, numbers and plot turns are where the information is.
+#%%
+def surprise_html(ids):
+    x = mx.array([ids[:-1]]); y = mx.array([ids[1:]])
+    logits, _ = model(x)
+    ce = np.array(nn.losses.cross_entropy(logits.astype(mx.float32), y, reduction="none")[0])
+    spans = [f"<span style='color:#888'>{htmllib.escape(enc.decode([ids[0]]))}</span>"]
+    for t, l in zip(ids[1:], ce):
+        a = min(l / 8, 1.0)
+        spans.append(f"<span title='p = {np.exp(-l):.3f}' style='background:rgba(220,40,40,{a:.2f});border-radius:2px'>"
+                     f"{htmllib.escape(enc.decode([t])).replace(chr(10), '<br>')}</span>")
+    return (f"<div style='font-family:Georgia,serif;font-size:14px;line-height:1.7;max-width:820px'>{''.join(spans)}</div>"
+            f"<div style='font-size:12px;color:#666;margin-top:6px'>mean loss {ce.mean():.2f} nats/token · shading saturates at 8 nats (p ≈ 0.0003)</div>")
+
+start = int(ends[100]) + 1                                     # a story boundary in the validation set
+story = np.asarray(val_data[start:start + 160]).astype(int).tolist()
+story = story[:story.index(EOT)] if EOT in story else story
+display(HTML(surprise_html(story)))
+#%% md
+### What comes next?
+
+The model's probability distribution over the next token for a few prompts. A good language model is sharply confident where the continuation is forced by grammar or the story, and spread out where several continuations are reasonable.
+#%%
+prompts = ["Once upon a time, there was a little", "Tom and Sue went to the", "She was very sad because her", "The cat said, \""]
+fig, axes = plt.subplots(1, len(prompts), figsize=(14, 3.6))
+for a, pr in zip(axes, prompts):
+    logits, _ = model(mx.array([enc.encode_ordinary(pr)]))
+    probs = np.array(mx.softmax(logits[0, -1].astype(mx.float32)))
+    top = np.argsort(probs)[::-1][:10]
+    a.barh(range(10)[::-1], probs[top], color="tab:blue")
+    a.set_yticks(range(10)[::-1]); a.set_yticklabels([repr(enc.decode([int(t)])) for t in top], fontsize=8)
+    a.set_xlim(0, 1); a.set_title(f"“…{pr[-22:]}”", fontsize=9); a.set_xlabel("probability")
+plt.tight_layout(); plt.show()
+#%% md
+### Attention patterns
+
+The causal attention weights of individual heads on one sentence: row *i* shows where the token at position *i* looks. Heads specialise without being told to. Common patterns in trained models: attending to the **previous token**, to the **first token** (an "attention sink" used when nothing else is relevant), and to **earlier mentions of the same entity**, which is how a name introduced at the start of a story is carried forward.
+#%%
+def attention_maps(ids, layer):
+    """Attention probabilities (heads, T, T) of one layer, recomputed explicitly (the training path uses a fused kernel)."""
+    x = model.emb(mx.array([ids]))
+    for b in model.blocks[:layer]:
+        x, _ = b(x)
+    att = model.blocks[layer].attn
+    q, k, _ = mx.split(att.qkv(model.blocks[layer].n1(x)), 3, axis=-1)
+    T = len(ids)
+    q, k = (t.reshape(1, T, att.n_head, att.hd).transpose(0, 2, 1, 3) for t in (q, k))
+    q, k = att.rope(q), att.rope(k)
+    s = (q.astype(mx.float32) @ k.astype(mx.float32).transpose(0, 1, 3, 2)) * att.hd ** -0.5
+    s = mx.where(mx.tril(mx.ones((T, T))) > 0, s, -float("inf"))
+    return np.array(mx.softmax(s, axis=-1)[0])
+
+sent = "Lily had a red ball. She played with the ball in the park. Then Lily gave the ball to"
+ids = enc.encode_ordinary(sent); labels = [enc.decode([t]) for t in ids]
+L = len(model.blocks)
+picks = [(0, h) for h in range(2)] + [(L // 2, h) for h in range(3)] + [(L - 1, h) for h in range(3)]
+maps = {l: attention_maps(ids, l) for l in {l for l, _ in picks}}
+fig, axes = plt.subplots(2, 4, figsize=(15, 8))
+for a, (l, h) in zip(axes.flat, picks):
+    a.imshow(maps[l][h], cmap="Blues", vmin=0, vmax=1)
+    a.set_title(f"layer {l}, head {h}", fontsize=9); a.grid(False)
+    a.set_xticks(range(len(ids))); a.set_xticklabels(labels, rotation=90, fontsize=6)
+    a.set_yticks(range(len(ids))); a.set_yticklabels(labels, fontsize=6)
+plt.suptitle("Attention weights (row = query token, column = key token)"); plt.tight_layout(); plt.show()
+#%% md
 ## Result
 
-In the default 30-minute run on the M5 Max (2,221 steps, 73M tokens at 41k tokens/s, 35 GiB peak), validation loss fell from 10.97 (uniform over 50k tokens) to 1.63 nats/token. The samples are grammatical, mostly coherent short stories with recurring characters and dialogue; the plot logic still slips (Tim is "happy to be on the ground" while climbing a tree). Training had not converged: loss was still dropping by ~0.04 per 250 steps.
+In the default 30-minute run on the M5 Max (2,241 steps, 73M tokens at a steady 41k tokens/s, 35 GiB peak), validation loss fell from 10.97 (uniform over 50k tokens) to 1.61 nats/token. The sample log under the dashboard shows the stages: random tokens at step 1, fragments of dialogue at step 50, "there was a little girl named Lily" by step 100, and coherent story openings from step 500 on. The final samples are grammatical stories with dialogue and a moral; the logic still slips (Spot's friend is "a nice dog named Spot"; lightning "is melting"). Training had not converged: validation loss was still falling by about 0.03–0.05 per 250 steps, with the learning rate still near its peak.
+
+The analysis plots show the model using its context (loss falls from 3.99 nats at the first position of a window to 1.54 over the last 64), confident predictions where the story constrains the next word (*"there was a little"* → *girl* 69%, *boy* 19%), and attention heads that specialise: several attend to the previous token or the first token, and in the last layers, *gave* and *to* attend back to *Lily* and *ball*.
 
 ## What to try next
 
