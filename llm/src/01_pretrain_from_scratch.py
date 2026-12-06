@@ -134,73 +134,218 @@ ax.legend(); plt.tight_layout(); plt.show()
 #%% md
 ## Model
 
-A Llama-style decoder: token embedding → `n_layer` × (RMSNorm → causal attention with RoPE → residual; RMSNorm → SwiGLU MLP → residual) → RMSNorm → output projection tied to the embedding. The SwiGLU hidden width is 8/3·d rounded to a multiple of 64, which keeps its parameter count equal to a 4·d GELU MLP. Output projections of each residual branch are initialised with a smaller standard deviation (scaled by 1/√(2·n_layer)), as in GPT-2, so the residual stream does not grow with depth at initialisation.
+The model is a stack of identical **blocks**, between an embedding at the input and a projection back to the vocabulary at the output. The same design (with more and wider blocks) is used by Llama, Qwen and Mistral.
+
+```
+token ids (B, T)
+   │
+   ▼  Embedding: each token id → a vector of D numbers
+x  (B, T, D)
+   │
+   ├─▶ Block 1 ─▶ Block 2 ─▶ … ─▶ Block 12          each block:
+   │                                                   x = x + Attention(RMSNorm(x))   tokens exchange information
+   ▼                                                   x = x + MLP(RMSNorm(x))         each token is processed on its own
+RMSNorm
+   │
+   ▼  Output projection (the embedding matrix, transposed)
+logits (B, T, V): a score for every possible next token, at every position
+```
+
+Shapes in the comments below use **B** = batch size, **T** = number of tokens, **D** = model width (768), **H** = attention heads (12), **Dh** = D / H = 64 dimensions per head, **V** = vocabulary size (50,257).
+
+The next cells build each component, from the inside out, with a small check or picture of what it does.
+#%% md
+### 1. RMSNorm: keep every vector at a steady scale
+
+Before each sub-layer, each token's vector is divided by its root-mean-square and multiplied by a learned per-dimension gain $w$:
+
+$$\text{RMSNorm}(x) = \frac{x}{\sqrt{\tfrac{1}{D}\sum_i x_i^2 + \epsilon}} \odot w$$
+
+Without it, the vectors flowing through 12 blocks would grow or shrink and training would be unstable. MLX has it built in as `nn.RMSNorm`; the check below confirms it computes exactly the formula above.
 #%%
+x = mx.random.normal((2, 5, 8), key=mx.random.key(1))       # (B=2, T=5, D=8) of random numbers
+norm = nn.RMSNorm(8)
+by_hand = x / mx.sqrt(mx.mean(x ** 2, axis=-1, keepdims=True) + 1e-5) * norm.weight
+print("nn.RMSNorm matches the formula:", mx.allclose(norm(x), by_hand, atol=1e-5).item())
+print("root-mean-square of each vector after the norm:", np.round(np.array(mx.sqrt(mx.mean(norm(x) ** 2, axis=-1))[0]), 3))
+#%% md
+### 2. Rotary position embedding (RoPE): tell attention where tokens are
+
+Attention by itself does not know word order. RoPE adds it by **rotating** each query and key vector by an angle proportional to its position (pairs of dimensions rotate at different speeds, like the hands of a clock). Since rotating both vectors changes their dot product only by the *difference* of their angles, the attention score between two tokens depends on **how far apart** they are, not on where they sit in the text.
+
+The picture checks that: the same vector is placed at every position 0–63 and rotated; the dot product between positions *i* and *j* is constant along each diagonal (each fixed distance *i − j*).
+#%%
+rope = nn.RoPE(64, base=10000)
+v = mx.random.normal((1, 1, 1, 64), key=mx.random.key(2))   # one vector, Dh = 64
+same_vec = mx.broadcast_to(v, (1, 1, 64, 64))                # ...placed at positions 0..63
+rotated = rope(same_vec)[0, 0]                               # (positions, Dh)
+dots = np.array(rotated @ rotated.T)                         # (positions, positions)
+
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.6))
+ax[0].imshow(dots, cmap="RdBu_r"); ax[0].set_title("q·k after RoPE (same vector at every position)")
+ax[0].set_xlabel("key position j"); ax[0].set_ylabel("query position i"); ax[0].grid(False)
+ax[1].plot([dots[i, i - 10] for i in range(10, 64)], label="distance 10, at different positions")
+ax[1].plot([dots[i, i - 3] for i in range(3, 64)], label="distance 3, at different positions")
+ax[1].set_ylim(dots.min() * 1.1, dots.max() * 1.1); ax[1].set_xlabel("query position"); ax[1].set_title("Same distance → same score"); ax[1].legend(fontsize=8)
+plt.tight_layout(); plt.show()
+#%% md
+### 3. Causal self-attention: let each token read the earlier ones
+
+Each token makes three vectors from its own state: a **query** ("what am I looking for?"), a **key** ("what do I contain?") and a **value** ("what do I pass on?"). Token *i* scores every earlier token *j* by $q_i \cdot k_j / \sqrt{D_h}$, turns the scores into weights with a softmax, and takes the weighted average of their values:
+
+$$\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{QK^\top}{\sqrt{D_h}} + M\right) V, \qquad M_{ij} = \begin{cases} 0 & j \le i \\ -\infty & j > i \end{cases}$$
+
+The mask $M$ makes it **causal**: a token cannot look at the future, which is what it is being trained to predict. This runs in **H = 12 heads** in parallel, each on its own 64-dimensional slice, so different heads can look for different things.
+
+`attention_weights` below is the formula written out; the model itself calls `mx.fast.scaled_dot_product_attention`, a fused GPU kernel that computes the same thing without storing the T × T weight matrix. The **KV cache** is only used when generating text: keys and values of earlier tokens are kept, so each new token is processed alone instead of re-running the whole sequence.
+#%%
+def attention_weights(q, k):
+    """softmax(q·kᵀ/√Dh + causal mask). q, k: (B, H, T, Dh) -> weights (B, H, T, T)."""
+    T, Dh = q.shape[2], q.shape[3]
+    scores = (q.astype(mx.float32) @ k.astype(mx.float32).transpose(0, 1, 3, 2)) / math.sqrt(Dh)
+    causal = mx.tril(mx.ones((T, T))) > 0                      # True where key position <= query position
+    return mx.softmax(mx.where(causal, scores, -float("inf")), axis=-1)
+
+
 class Attention(nn.Module):
     def __init__(self, d, n_head):
         super().__init__()
         self.n_head, self.hd = n_head, d // n_head
-        self.qkv = nn.Linear(d, 3 * d, bias=False)
-        self.out = nn.Linear(d, d, bias=False)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)     # makes query, key and value in one matrix multiply
+        self.out = nn.Linear(d, d, bias=False)         # mixes the heads' outputs back together
         self.rope = nn.RoPE(self.hd, base=10000)
+
+    def split_heads(self, t, B, T):
+        """(B, T, D) -> (B, H, T, Dh): give each head its own slice of the vector."""
+        return t.reshape(B, T, self.n_head, self.hd).transpose(0, 2, 1, 3)
 
     def __call__(self, x, cache=None):
         B, T, D = x.shape
-        q, k, v = mx.split(self.qkv(x), 3, axis=-1)
-        q, k, v = (t.reshape(B, T, self.n_head, self.hd).transpose(0, 2, 1, 3) for t in (q, k, v))
-        offset = 0
-        if cache is not None and cache[0] is not None:
-            offset = cache[0].shape[2]
-        q, k = self.rope(q, offset=offset), self.rope(k, offset=offset)
-        if cache is not None and cache[0] is not None:
-            k, v = mx.concatenate([cache[0], k], axis=2), mx.concatenate([cache[1], v], axis=2)
-        mask = "causal" if T > 1 else None
-        y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.hd ** -0.5, mask=mask)
-        return self.out(y.transpose(0, 2, 1, 3).reshape(B, T, D)), (k, v)
 
+        # 1. queries, keys, values for every token, split into heads: 3 × (B, H, T, Dh)
+        q, k, v = mx.split(self.qkv(x), 3, axis=-1)
+        q, k, v = self.split_heads(q, B, T), self.split_heads(k, B, T), self.split_heads(v, B, T)
+
+        # 2. rotate queries and keys by their position (when generating, positions continue after the cache)
+        n_past = 0 if cache is None else cache[0].shape[2]
+        q, k = self.rope(q, offset=n_past), self.rope(k, offset=n_past)
+
+        # 3. generation only: prepend the cached keys and values of earlier tokens
+        if cache is not None:
+            k = mx.concatenate([cache[0], k], axis=2)
+            v = mx.concatenate([cache[1], v], axis=2)
+
+        # 4. weighted average of values (same result as attention_weights(q, k) @ v, but fused and faster)
+        mask = "causal" if T > 1 else None             # a single new token may look at everything before it
+        y = mx.fast.scaled_dot_product_attention(q, k, v, scale=1 / math.sqrt(self.hd), mask=mask)
+
+        # 5. join the heads back into one vector per token: (B, H, T, Dh) -> (B, T, D)
+        y = y.transpose(0, 2, 1, 3).reshape(B, T, D)
+        return self.out(y), (k, v)
+
+
+# check: the fused kernel equals the formula written out
+att = Attention(64, 4)
+x = mx.random.normal((1, 6, 64), key=mx.random.key(3))
+q, k, v = (att.split_heads(t, 1, 6) for t in mx.split(att.qkv(x), 3, axis=-1))
+q, k = att.rope(q), att.rope(k)
+by_hand = (attention_weights(q, k) @ v).transpose(0, 2, 1, 3).reshape(1, 6, 64)
+print("fused attention matches the formula:", mx.allclose(att(x)[0], att.out(by_hand), atol=1e-4).item())
+
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.6))
+ax[0].imshow(np.tril(np.ones((8, 8))), cmap="Greens"); ax[0].set_title("Causal mask: who may look at whom")
+w = np.array(attention_weights(q, k)[0, 0])
+ax[1].imshow(w, cmap="Blues", vmin=0, vmax=1); ax[1].set_title("Weights of one head (untrained): rows sum to 1")
+for a in ax:
+    a.set_xlabel("key position (looked at)"); a.set_ylabel("query position (looking)"); a.grid(False)
+plt.tight_layout(); plt.show()
+#%% md
+### 4. SwiGLU MLP: process each token on its own
+
+After attention has mixed information *between* tokens, the MLP transforms each token's vector separately. SwiGLU (Shazeer, 2020) uses two parallel projections: one passes through the smooth SiLU activation and acts as a **gate** that scales the other, element by element:
+
+$$\text{MLP}(x) = W_\text{down}\big(\,\text{SiLU}(W_\text{gate}\,x) \odot W_\text{up}\,x\,\big), \qquad \text{SiLU}(z) = z \cdot \sigma(z)$$
+
+The hidden width is 8/3 · D, rounded up to a multiple of 64 (2,048 for D = 768). With three matrices instead of two, this keeps the parameter count equal to the classic 4 · D MLP.
+#%%
 class MLP(nn.Module):
     def __init__(self, d):
         super().__init__()
-        h = 64 * math.ceil(8 * d / 3 / 64)
-        self.gate, self.up, self.down = nn.Linear(d, h, bias=False), nn.Linear(d, h, bias=False), nn.Linear(h, d, bias=False)
-    def __call__(self, x):
+        hidden = 64 * math.ceil(8 * d / 3 / 64)
+        self.gate = nn.Linear(d, hidden, bias=False)
+        self.up = nn.Linear(d, hidden, bias=False)
+        self.down = nn.Linear(hidden, d, bias=False)
+
+    def __call__(self, x):                             # (B, T, D) -> (B, T, D)
         return self.down(nn.silu(self.gate(x)) * self.up(x))
 
+
+z = mx.linspace(-5, 5, 200)
+fig, ax = plt.subplots(figsize=(6, 3))
+for f, name in [(nn.relu, "ReLU"), (nn.gelu, "GELU (GPT-2)"), (nn.silu, "SiLU (used in the gate)")]:
+    ax.plot(np.array(z), np.array(f(z)), label=name)
+ax.set_xlabel("input"); ax.set_ylabel("output"); ax.set_title("Activation functions"); ax.legend(fontsize=8)
+plt.tight_layout(); plt.show()
+print(f"hidden width for D={CFG['d']}: {MLP(CFG['d']).gate.weight.shape[0]}")
+#%% md
+### 5. Block: attention, then MLP, each with a residual connection
+
+Each sub-layer **adds** its output to the running vector $x$ instead of replacing it (a residual connection, from ResNet). The vector $x$ is often called the *residual stream*: every block reads from it and writes a small update into it. Normalising the *input* of each sub-layer (pre-norm) rather than its output keeps this stream well-behaved in deep stacks.
+#%%
 class Block(nn.Module):
     def __init__(self, d, n_head):
         super().__init__()
-        self.n1, self.n2 = nn.RMSNorm(d), nn.RMSNorm(d)
-        self.attn, self.mlp = Attention(d, n_head), MLP(d)
-    def __call__(self, x, cache=None):
-        a, cache = self.attn(self.n1(x), cache)
-        x = x + a
-        return x + self.mlp(self.n2(x)), cache
+        self.n1, self.attn = nn.RMSNorm(d), Attention(d, n_head)
+        self.n2, self.mlp = nn.RMSNorm(d), MLP(d)
 
+    def __call__(self, x, cache=None):
+        update, cache = self.attn(self.n1(x), cache)
+        x = x + update                                 # tokens exchange information
+        x = x + self.mlp(self.n2(x))                   # each token is processed on its own
+        return x, cache
+#%% md
+### 6. The full model
+
+Token embedding → 12 blocks → final RMSNorm → output projection. The output projection reuses the embedding matrix (**weight tying**): the vector that represents a token at the input is also the one its score is measured against at the output. That saves 38.6M parameters.
+
+Initial weights are random with standard deviation 0.02. The two projections that write into the residual stream (`attn.out` and `mlp.down`) start smaller, scaled by $1/\sqrt{2 \cdot n_\text{layer}}$ as in GPT-2, so that 24 additions do not make the stream grow with depth at initialisation.
+#%%
 class GPT(nn.Module):
     def __init__(self, vocab, d, n_layer, n_head):
         super().__init__()
         self.emb = nn.Embedding(vocab, d)
         self.blocks = [Block(d, n_head) for _ in range(n_layer)]
         self.norm = nn.RMSNorm(d)
-        std, out_std = 0.02, 0.02 / math.sqrt(2 * n_layer)
+
+        std = 0.02
+        residual_std = std / math.sqrt(2 * n_layer)   # for layers that write into the residual stream
         self.emb.weight = mx.random.normal(self.emb.weight.shape) * std
         for b in self.blocks:
-            for lin, s in [(b.attn.qkv, std), (b.attn.out, out_std), (b.mlp.gate, std), (b.mlp.up, std), (b.mlp.down, out_std)]:
-                lin.weight = mx.random.normal(lin.weight.shape) * s
+            for layer, s in [(b.attn.qkv, std), (b.attn.out, residual_std),
+                             (b.mlp.gate, std), (b.mlp.up, std), (b.mlp.down, residual_std)]:
+                layer.weight = mx.random.normal(layer.weight.shape) * s
 
     def __call__(self, idx, caches=None):
-        x = self.emb(idx)
-        new = []
-        for i, b in enumerate(self.blocks):
-            x, c = b(x, None if caches is None else caches[i])
-            new.append(c)
-        return self.emb.as_linear(self.norm(x)), new          # weight tying
+        """idx: (B, T) token ids -> logits (B, T, V), plus one key/value cache per block."""
+        x = self.emb(idx)                              # (B, T, D)
+        if caches is None:
+            caches = [None] * len(self.blocks)
+        new_caches = []
+        for block, cache in zip(self.blocks, caches):
+            x, cache = block(x, cache)
+            new_caches.append(cache)
+        logits = self.emb.as_linear(self.norm(x))      # weight tying: x @ embedding.T -> (B, T, V)
+        return logits, new_caches
+
 
 model = GPT(enc.n_vocab, CFG["d"], CFG["n_layer"], CFG["n_head"])
+logits, _ = model(mx.array([[1, 2, 3]]))
+print("input (1, 3) token ids -> logits", logits.shape)
 n_params = sum(v.size for _, v in tree_flatten(model.parameters()))
 n_emb = model.emb.weight.size
 print(f"{n_params / 1e6:.1f}M parameters ({(n_params - n_emb) / 1e6:.1f}M excluding the embedding)")
-
+print(f"loss of the untrained model ≈ ln(V) = {math.log(enc.n_vocab):.2f}: it starts by guessing uniformly")
+#%%
 groups = {"embedding (tied output)": 0, "attention": 0, "MLP (SwiGLU)": 0, "norms": 0}
 for name, v in tree_flatten(model.parameters()):
     key = "embedding (tied output)" if name.startswith("emb") else "attention" if ".attn." in name else "MLP (SwiGLU)" if ".mlp." in name else "norms"
@@ -459,11 +604,9 @@ def attention_maps(ids, layer):
     att = model.blocks[layer].attn
     q, k, _ = mx.split(att.qkv(model.blocks[layer].n1(x)), 3, axis=-1)
     T = len(ids)
-    q, k = (t.reshape(1, T, att.n_head, att.hd).transpose(0, 2, 1, 3) for t in (q, k))
+    q, k = att.split_heads(q, 1, T), att.split_heads(k, 1, T)
     q, k = att.rope(q), att.rope(k)
-    s = (q.astype(mx.float32) @ k.astype(mx.float32).transpose(0, 1, 3, 2)) * att.hd ** -0.5
-    s = mx.where(mx.tril(mx.ones((T, T))) > 0, s, -float("inf"))
-    return np.array(mx.softmax(s, axis=-1)[0])
+    return np.array(attention_weights(q, k)[0])
 
 sent = "Lily had a red ball. She played with the ball in the park. Then Lily gave the ball to"
 ids = enc.encode_ordinary(sent); labels = [enc.decode([t]) for t in ids]
